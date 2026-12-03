@@ -1,0 +1,13 @@
+k,comparison,n_students,wins,losses,ties,p_value
+0,blend_rows_knn_tuned vs population_knn,34,0,0,34,
+0,blend_rows_knn_tuned vs individual_mean,34,25,9,0,0.006879202323034406
+1,blend_rows_knn_tuned vs population_knn,34,16,9,9,0.33947890807294845
+1,blend_rows_knn_tuned vs individual_mean,34,23,11,0,0.039095704327337444
+2,blend_shrinkage_tuned vs population_knn,34,14,20,0,0.959630478406325
+2,blend_shrinkage_tuned vs individual_mean,34,26,8,0,0.00281744496896863
+3,blend_rows_knn_tuned vs population_knn,34,20,8,6,0.004312553893837358
+3,blend_rows_knn_tuned vs individual_mean,34,20,14,0,0.4265116018941626
+4,blend_shrinkage_tuned vs population_knn,34,18,16,0,0.4069843718316406
+4,blend_shrinkage_tuned vs individual_mean,34,21,13,0,0.14780059340409935
+5,blend_shrinkage_tuned vs population_knn,34,22,12,0,0.03742745553608984
+5,blend_shrinkage_tuned vs individual_mean,34,18,16,0,0.7871285933069885

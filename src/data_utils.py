@@ -138,6 +138,22 @@ def impute_from_train(
     return tuple(t.fillna(medians) for t in (train, *others))
 
 
+def split_seen_test(student: pd.DataFrame, k: int) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Split one student's rows into their first k weeks (seen) and the rest (test).
+
+    Used both by the outer LOSO loop and by inner tuning loops that simulate it.
+
+    Args:
+        student: Rows of a single student (only weeks with a target).
+        k: Number of earliest available weeks treated as seen.
+
+    Returns:
+        (seen, test) DataFrames.
+    """
+    ordered = student.sort_values("week")
+    return ordered.iloc[:k], ordered.iloc[k:]
+
+
 def features(df: pd.DataFrame) -> np.ndarray:
     """Return the model feature matrix for a table.
 

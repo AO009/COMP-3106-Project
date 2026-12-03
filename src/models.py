@@ -12,12 +12,14 @@ Hyperparameters are tuned inside ``fit`` with GroupKFold over training students.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import hashlib
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 import numpy as np
 import pandas as pd
-from sklearn.base import BaseEstimator
+from sklearn.base import BaseEstimator, clone
+from sklearn.linear_model import Ridge
 from sklearn.model_selection import GridSearchCV, GroupKFold
 from sklearn.naive_bayes import GaussianNB
 from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
@@ -25,13 +27,22 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
 
-from data_utils import TARGET_CLF, TARGET_REG, features
+from data_utils import FEATURES, TARGET_CLF, TARGET_REG, features, split_seen_test
 
 RANDOM_STATE: int = 0
 N_INNER_FOLDS: int = 5
 
 TREE_GRID: dict[str, list[int]] = {"max_depth": [2, 3, 4, 5], "min_samples_leaf": [5, 10]}
 KNN_GRID: dict[str, list[int]] = {"knn__n_neighbors": [5, 10, 15, 25]}
+
+# Personalization (Step 4)
+# Candidate weights of the held-out student's own weeks. Row blends duplicate rows
+# (k-NN), so their weights must be integers; shrinkage accepts any positive weight.
+ROW_W_GRID: list[float] = [1, 2, 5, 10, 20, 50]
+SHRINKAGE_W_GRID: list[float] = [0.25, 0.5, 1, 2, 5, 10, 20]
+RIDGE_ALPHA: float = 1.0
+MIN_RIDGE_WEEKS: int = 3  # individual_ridge needs at least this many own weeks
+SHRINKAGE_C: float = 1.0  # prior strength of the population prediction in blend_shrinkage
 
 PredictFn = Callable[[pd.DataFrame], np.ndarray]
 FitFn = Callable[[pd.DataFrame, pd.DataFrame], PredictFn]
@@ -169,6 +180,64 @@ def fit_running_mean(train: pd.DataFrame, seen: pd.DataFrame) -> PredictFn:
 # Population regression models
 # --------------------------------------------------------------------------
 
+# Tuned population models, keyed by the exact training table. The same training
+# students are reused for every k (and every w), so tuning runs once per table.
+_POPULATION_CACHE: dict[tuple[str, str], BaseEstimator] = {}
+
+
+def _table_key(name: str, train: pd.DataFrame) -> tuple[str, str]:
+    """Build a cache key from a model name and the content of a training table.
+
+    Args:
+        name: Model name.
+        train: Training rows.
+
+    Returns:
+        (name, content hash) tuple.
+    """
+    digest = hashlib.sha1(
+        pd.util.hash_pandas_object(train[["uid", *FEATURES, TARGET_REG]], index=False)
+        .to_numpy().tobytes()
+    ).hexdigest()
+    return name, digest
+
+
+def tuned_population_tree(train: pd.DataFrame) -> DecisionTreeRegressor:
+    """Decision tree regressor tuned by grouped CV on MAE and fit on ``train`` (cached).
+
+    Args:
+        train: Training rows.
+
+    Returns:
+        The fitted, tuned tree.
+    """
+    key = _table_key("tree", train)
+    if key not in _POPULATION_CACHE:
+        _POPULATION_CACHE[key] = tune(DecisionTreeRegressor(random_state=RANDOM_STATE),
+                                      TREE_GRID, train, TARGET_REG, "neg_mean_absolute_error")
+    return _POPULATION_CACHE[key]
+
+
+def tuned_population_knn(train: pd.DataFrame) -> Pipeline:
+    """Standardized k-NN regressor tuned by grouped CV on MAE and fit on ``train`` (cached).
+
+    The scaler is part of the pipeline, so it is fit on training data only (and
+    refit inside each inner fold).
+
+    Args:
+        train: Training rows.
+
+    Returns:
+        The fitted, tuned pipeline (scaler + k-NN).
+    """
+    key = _table_key("knn", train)
+    if key not in _POPULATION_CACHE:
+        pipe = Pipeline([("scale", StandardScaler()), ("knn", KNeighborsRegressor())])
+        _POPULATION_CACHE[key] = tune(pipe, KNN_GRID, train, TARGET_REG,
+                                      "neg_mean_absolute_error")
+    return _POPULATION_CACHE[key]
+
+
 def fit_tree_regressor(train: pd.DataFrame, seen: pd.DataFrame) -> PredictFn:
     """Population decision tree regressor, depth/leaf size tuned by grouped CV on MAE.
 
@@ -179,16 +248,11 @@ def fit_tree_regressor(train: pd.DataFrame, seen: pd.DataFrame) -> PredictFn:
     Returns:
         Predict function of the tuned tree.
     """
-    model = tune(DecisionTreeRegressor(random_state=RANDOM_STATE), TREE_GRID,
-                 train, TARGET_REG, "neg_mean_absolute_error")
-    return sklearn_predictor(model)
+    return sklearn_predictor(tuned_population_tree(train))
 
 
 def fit_knn_regressor(train: pd.DataFrame, seen: pd.DataFrame) -> PredictFn:
     """Population k-NN regressor on standardized features, k tuned by grouped CV on MAE.
-
-    The scaler is part of the pipeline, so it is fit on training data only (and
-    refit inside each inner fold).
 
     Args:
         train: Training rows.
@@ -197,9 +261,7 @@ def fit_knn_regressor(train: pd.DataFrame, seen: pd.DataFrame) -> PredictFn:
     Returns:
         Predict function of the tuned k-NN.
     """
-    pipe = Pipeline([("scale", StandardScaler()), ("knn", KNeighborsRegressor())])
-    model = tune(pipe, KNN_GRID, train, TARGET_REG, "neg_mean_absolute_error")
-    return sklearn_predictor(model)
+    return sklearn_predictor(tuned_population_knn(train))
 
 
 # --------------------------------------------------------------------------
@@ -290,3 +352,237 @@ def population_classification_specs() -> list[ModelSpec]:
         ModelSpec("population_knn_clf", "classification", fit_knn_classifier),
         ModelSpec("population_nb", "classification", fit_naive_bayes),
     ]
+
+
+# --------------------------------------------------------------------------
+# Step 4: individual models (held-out student's own seen weeks only)
+# --------------------------------------------------------------------------
+
+def fit_individual_ridge(train: pd.DataFrame, seen: pd.DataFrame) -> PredictFn:
+    """Ridge regression (alpha = RIDGE_ALPHA) trained only on the student's seen weeks.
+
+    Features are standardized on the seen weeks (ridge's penalty is scale-
+    dependent). With fewer than MIN_RIDGE_WEEKS seen weeks it falls back to the
+    student's running mean (and to the global training mean for k = 0).
+
+    Args:
+        train: Training rows (used only by the k = 0 fallback).
+        seen: The held-out student's first k weeks.
+
+    Returns:
+        Predict function.
+    """
+    if len(seen) < MIN_RIDGE_WEEKS:
+        return fit_running_mean(train, seen)
+    model = Pipeline([("scale", StandardScaler()), ("ridge", Ridge(alpha=RIDGE_ALPHA))])
+    model.fit(features(seen), seen[TARGET_REG].to_numpy())
+    return sklearn_predictor(model)
+
+
+# --------------------------------------------------------------------------
+# Step 4: weighted blends (population data + the student's seen weeks)
+# --------------------------------------------------------------------------
+
+def personalize_rows_knn(pop: Pipeline, train: pd.DataFrame, seen: pd.DataFrame,
+                         w: float) -> PredictFn:
+    """k-NN trained on all training students plus the student's seen rows weighted w times.
+
+    KNeighborsRegressor has no ``sample_weight``, so weighting is implemented by
+    duplicating each of the student's k seen rows ``w`` times (w must be an
+    integer). Duplicates make the student's own weeks more likely to be among the
+    nearest neighbours and give them w votes each in the neighbour average. The
+    number of neighbours comes from the population tuning (``pop``); the scaler
+    is refit on the combined rows.
+
+    Args:
+        pop: Tuned population k-NN pipeline (fit on ``train``).
+        train: Training rows (other students).
+        seen: The held-out student's first k weeks.
+        w: Weight of each seen row = number of copies (positive integer).
+
+    Returns:
+        Predict function; equals the population k-NN when ``seen`` is empty.
+    """
+    if w != int(w) or w < 1:
+        raise ValueError(f"blend_rows_knn needs a positive integer weight, got w={w}")
+    if seen.empty:
+        return sklearn_predictor(pop)
+    combined = pd.concat([train, *([seen] * int(w))], ignore_index=True)
+    model = clone(pop).fit(features(combined), combined[TARGET_REG].to_numpy())
+    return sklearn_predictor(model)
+
+
+def personalize_rows_tree(pop: DecisionTreeRegressor, train: pd.DataFrame,
+                          seen: pd.DataFrame, w: float) -> PredictFn:
+    """Decision tree trained on training students plus the student's seen rows with sample_weight w.
+
+    Depth and leaf size come from the population tuning (``pop``). Note that
+    ``min_samples_leaf`` counts rows, not weight, so a leaf can still be made
+    of a few heavily weighted rows.
+
+    Args:
+        pop: Tuned population tree (fit on ``train``).
+        train: Training rows (other students).
+        seen: The held-out student's first k weeks.
+        w: Weight of each seen row (training rows have weight 1).
+
+    Returns:
+        Predict function; equals the population tree when ``seen`` is empty.
+    """
+    if seen.empty:
+        return sklearn_predictor(pop)
+    combined = pd.concat([train, seen], ignore_index=True)
+    weights = np.r_[np.ones(len(train)), np.full(len(seen), float(w))]
+    model = clone(pop).fit(features(combined), combined[TARGET_REG].to_numpy(),
+                           sample_weight=weights)
+    return sklearn_predictor(model)
+
+
+def personalize_shrinkage(pop: Pipeline, train: pd.DataFrame, seen: pd.DataFrame,
+                          w: float) -> PredictFn:
+    """Shrink the population k-NN prediction towards the student's own mean.
+
+        pred = (c * pop_pred + w * k * personal_mean) / (c + w * k),   c = SHRINKAGE_C
+
+    This is a precision-weighted average of two estimates: the population
+    prediction counts as ``c`` pseudo-observations and each of the student's k
+    seen weeks counts as ``w`` observations. With k = 0 it is exactly the
+    population model; as k grows, trust shifts towards the personal mean, and
+    faster for larger w (the personal share is w*k / (c + w*k), e.g. 0.75 for
+    w = 1, k = 3 and 0.98 for w = 20, k = 3). Unlike the personal mean alone it
+    keeps the population model's week-to-week variation (scaled by c / (c + w*k)).
+
+    Args:
+        pop: Tuned population k-NN pipeline (fit on ``train``).
+        train: Training rows (unused beyond ``pop``; kept for a uniform interface).
+        seen: The held-out student's first k weeks.
+        w: Weight of each seen week relative to the population prior.
+
+    Returns:
+        Predict function.
+    """
+    k = len(seen)
+    if k == 0:
+        return sklearn_predictor(pop)
+    personal_mean = float(seen[TARGET_REG].mean())
+    c = SHRINKAGE_C
+    return lambda rows: (c * pop.predict(features(rows)) + w * k * personal_mean) / (c + w * k)
+
+
+@dataclass(frozen=True)
+class Blend:
+    """A weighted blend of a population model and the held-out student's seen weeks.
+
+    Attributes:
+        name: Base name used in result tables.
+        population: Function returning the tuned population model for a training table.
+        personalize: Function (pop, train, seen, w) -> predict function.
+        w_grid: Candidate weights w for this blend.
+    """
+
+    name: str
+    population: Callable[[pd.DataFrame], BaseEstimator]
+    personalize: Callable[[BaseEstimator, pd.DataFrame, pd.DataFrame, float], PredictFn]
+    w_grid: list[float]
+
+    def fit(self, train: pd.DataFrame, seen: pd.DataFrame, w: float) -> PredictFn:
+        """Fit the blend with a fixed weight w.
+
+        Args:
+            train: Training rows.
+            seen: The held-out student's first k weeks.
+            w: Weight of the student's seen weeks.
+
+        Returns:
+            Predict function.
+        """
+        return self.personalize(self.population(train), train, seen, w)
+
+    def fixed(self, w: float) -> FitFn:
+        """Return a ModelSpec-compatible fit function with w fixed.
+
+        Args:
+            w: Weight of the student's seen weeks.
+
+        Returns:
+            Function (train, seen) -> predict function.
+        """
+        return lambda train, seen: self.fit(train, seen, w)
+
+
+BLENDS: list[Blend] = [
+    Blend("blend_rows_knn", tuned_population_knn, personalize_rows_knn, ROW_W_GRID),
+    Blend("blend_rows_tree", tuned_population_tree, personalize_rows_tree, ROW_W_GRID),
+    Blend("blend_shrinkage", tuned_population_knn, personalize_shrinkage, SHRINKAGE_W_GRID),
+]
+
+
+@dataclass
+class TunedBlend:
+    """A blend whose weight w is chosen inside each LOSO round, without the held-out student.
+
+    For a given k, the training students are split with GroupKFold
+    (N_INNER_FOLDS folds). Each inner validation student is treated exactly like
+    the outer held-out student: their first k weeks are "seen", the blend is fit
+    on the inner training students plus those weeks, and their remaining weeks
+    are predicted. The w with the lowest pooled inner MAE is then used to fit the
+    blend on all training students plus the outer student's seen weeks. Only
+    ``train`` is used for the choice; the outer ``seen`` rows are not.
+
+    Attributes:
+        blend: The blend to tune.
+        w_grid: Candidate weights (the blend's own w_grid).
+        choices: Log of (k, chosen w), one entry per call with k >= 1.
+    """
+
+    blend: Blend
+    choices: list[tuple[int, float]] = field(default_factory=list)
+
+    @property
+    def w_grid(self) -> list[float]:
+        """Candidate weights, taken from the blend."""
+        return self.blend.w_grid
+
+    def select_w(self, train: pd.DataFrame, k: int) -> float:
+        """Choose w by simulating the first-k-weeks setup on inner folds of ``train``.
+
+        Args:
+            train: Training rows (other students only).
+            k: Number of seen weeks of the outer held-out student.
+
+        Returns:
+            The weight with the lowest pooled inner MAE (ties -> smallest w).
+        """
+        abs_errors: dict[float, list[np.ndarray]] = {w: [] for w in self.w_grid}
+        folds = GroupKFold(n_splits=N_INNER_FOLDS).split(train, groups=train["uid"])
+        for inner_idx, val_idx in folds:
+            inner_train = train.iloc[inner_idx]
+            pop = self.blend.population(inner_train)
+            for _, student in train.iloc[val_idx].groupby("uid"):
+                seen, test = split_seen_test(student, k)
+                if test.empty:
+                    continue
+                y = test[TARGET_REG].to_numpy()
+                for w in self.w_grid:
+                    pred = self.blend.personalize(pop, inner_train, seen, w)(test)
+                    abs_errors[w].append(np.abs(pred - y))
+        inner_mae = {w: float(np.concatenate(errs).mean()) for w, errs in abs_errors.items()}
+        return min(self.w_grid, key=lambda w: inner_mae[w])
+
+    def __call__(self, train: pd.DataFrame, seen: pd.DataFrame) -> PredictFn:
+        """Fit the blend with w tuned on the training students (ModelSpec fit interface).
+
+        Args:
+            train: Training rows (other students).
+            seen: The held-out student's first k weeks.
+
+        Returns:
+            Predict function. For k = 0 every w gives the population model, so
+            no tuning is done.
+        """
+        k = len(seen)
+        if k == 0:
+            return self.blend.fit(train, seen, self.w_grid[0])
+        w = self.select_w(train, k)
+        self.choices.append((k, w))
+        return self.blend.fit(train, seen, w)

@@ -1,0 +1,13 @@
+k,comparison,n_students,wins,losses,ties,p_value,bonferroni_alpha,passes_bonferroni
+0,blend_shrinkage_tuned vs population_knn,34,0,0,34,,0.004545454545454546,False
+0,blend_shrinkage_tuned vs individual_mean,34,25,9,0,0.006879202323034406,0.004545454545454546,False
+1,blend_shrinkage_tuned vs population_knn,34,19,15,0,0.4775884869741276,0.004545454545454546,False
+1,blend_shrinkage_tuned vs individual_mean,34,26,8,0,0.0021831230260431767,0.004545454545454546,True
+2,blend_shrinkage_tuned vs population_knn,34,15,19,0,0.6242726562777534,0.004545454545454546,False
+2,blend_shrinkage_tuned vs individual_mean,34,25,9,0,0.013829763396643102,0.004545454545454546,False
+3,blend_shrinkage_tuned vs population_knn,34,17,17,0,0.49889484921004623,0.004545454545454546,False
+3,blend_shrinkage_tuned vs individual_mean,34,24,10,0,0.08113411313388497,0.004545454545454546,False
+4,blend_shrinkage_tuned vs population_knn,34,19,15,0,0.4265116018941626,0.004545454545454546,False
+4,blend_shrinkage_tuned vs individual_mean,34,21,13,0,0.3974188358988613,0.004545454545454546,False
+5,blend_shrinkage_tuned vs population_knn,34,22,12,0,0.03742745553608984,0.004545454545454546,False
+5,blend_shrinkage_tuned vs individual_mean,34,18,16,0,0.7871285933069885,0.004545454545454546,False

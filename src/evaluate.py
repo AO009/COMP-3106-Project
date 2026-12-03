@@ -13,27 +13,13 @@ from typing import Iterable
 
 import numpy as np
 import pandas as pd
-from scipy.stats import pearsonr
+from scipy.stats import pearsonr, wilcoxon
 from sklearn.metrics import accuracy_score, confusion_matrix, f1_score
 
-from data_utils import STRESS_LEVELS, impute_from_train
+from data_utils import STRESS_LEVELS, impute_from_train, split_seen_test
 from models import ModelSpec, PredictFn
 
 K_VALUES: list[int] = [0, 1, 2, 3, 4, 5]
-
-
-def split_seen_test(student: pd.DataFrame, k: int) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Split one student's rows into their first k weeks (seen) and the rest (test).
-
-    Args:
-        student: Rows of a single student (only weeks with a target).
-        k: Number of earliest available weeks treated as seen.
-
-    Returns:
-        (seen, test) DataFrames.
-    """
-    ordered = student.sort_values("week")
-    return ordered.iloc[:k], ordered.iloc[k:]
 
 
 def run_loso(df: pd.DataFrame, spec: ModelSpec, ks: Iterable[int] = K_VALUES) -> pd.DataFrame:
@@ -88,12 +74,50 @@ def regression_metrics(preds: pd.DataFrame) -> dict[str, float]:
     p = preds["y_pred"].to_numpy(dtype=float)
     err = p - y
     r = float(pearsonr(y, p)[0]) if np.ptp(p) > 0 else float("nan")
-    per_student = (preds.assign(abs_err=np.abs(err)).groupby("uid")["abs_err"].mean())
     return {
         "MAE": float(np.mean(np.abs(err))),
         "RMSE": float(np.sqrt(np.mean(err ** 2))),
         "r": r,
-        "per_student_MAE": float(per_student.mean()),
+        "per_student_MAE": float(per_student_mae(preds).mean()),
+    }
+
+
+def per_student_mae(preds: pd.DataFrame) -> pd.Series:
+    """Mean absolute error of each student's test rows.
+
+    Args:
+        preds: Prediction rows (uid, y_true, y_pred) for one model and one k.
+
+    Returns:
+        Series indexed by uid.
+    """
+    abs_err = (preds["y_pred"].astype(float) - preds["y_true"].astype(float)).abs()
+    return abs_err.groupby(preds["uid"]).mean()
+
+
+def paired_comparison(preds_a: pd.DataFrame, preds_b: pd.DataFrame) -> dict[str, float]:
+    """Compare two models' per-student MAE with a Wilcoxon signed-rank test.
+
+    Both prediction tables must cover the same students and test rows (same k).
+
+    Args:
+        preds_a: Predictions of model A (the challenger).
+        preds_b: Predictions of model B (the reference).
+
+    Returns:
+        Dict with n_students, wins (A has lower MAE), losses, ties and the
+        two-sided p_value (NaN if A and B are identical for every student).
+    """
+    a, b = per_student_mae(preds_a).align(per_student_mae(preds_b), join="inner")
+    diff = (a - b).to_numpy()
+    tol = 1e-12
+    p_value = float(wilcoxon(a, b).pvalue) if np.any(np.abs(diff) > tol) else float("nan")
+    return {
+        "n_students": int(len(diff)),
+        "wins": int(np.sum(diff < -tol)),
+        "losses": int(np.sum(diff > tol)),
+        "ties": int(np.sum(np.abs(diff) <= tol)),
+        "p_value": p_value,
     }
 
 

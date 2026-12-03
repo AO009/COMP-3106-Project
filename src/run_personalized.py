@@ -75,8 +75,13 @@ def build_specs() -> tuple[list[ModelSpec], dict[str, tuple[str, str]], dict[str
     return specs, meta, tuned
 
 
-def paired_tests(preds: pd.DataFrame, method: str = MAIN_METHOD) -> pd.DataFrame:
-    """Compare the pre-specified main method with each reference model at every k.
+def paired_tests(
+    preds: pd.DataFrame,
+    method: str = MAIN_METHOD,
+    references: tuple[str, ...] = REFERENCES,
+    ks: list[int] = K_VALUES,
+) -> pd.DataFrame:
+    """Compare a pre-specified main method with each reference model at every k.
 
     Uses a Wilcoxon signed-rank test on per-student MAE and a Bonferroni
     correction over all tests that could be run (comparisons where the two
@@ -86,15 +91,17 @@ def paired_tests(preds: pd.DataFrame, method: str = MAIN_METHOD) -> pd.DataFrame
     Args:
         preds: Predictions of all models (spec names in ``model``).
         method: Spec name of the main personalized method.
+        references: Spec names of the models to compare against.
+        ks: Values of k to test.
 
     Returns:
         One row per (k, comparison) with n_students, wins, losses, ties, p_value,
         bonferroni_alpha and passes_bonferroni.
     """
     rows = []
-    for k in K_VALUES:
+    for k in ks:
         challenger = preds[(preds["model"] == method) & (preds["k"] == k)]
-        for reference in REFERENCES:
+        for reference in references:
             ref = preds[(preds["model"] == reference) & (preds["k"] == k)]
             rows.append({"k": k, "comparison": f"{method} vs {reference}",
                          **paired_comparison(challenger, ref)})
@@ -125,17 +132,24 @@ def chosen_w_summary(tuned: dict[str, TunedBlend]) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def plot_error_vs_k(results: pd.DataFrame, out: Path) -> None:
+def plot_error_vs_k(results: pd.DataFrame, out: Path,
+                    styles: dict[str, dict[str, str]] = STYLE) -> None:
     """Plot pooled MAE vs k for the reference models, individual models and tuned blends.
 
     Args:
         results: Metrics table with columns model, w, k, MAE.
         out: Output PNG path.
+        styles: Models to draw (in legend order) and their line styles.
     """
     fig, ax = plt.subplots(figsize=(7.5, 4.8))
-    for model, style in STYLE.items():
+    for model, style in styles.items():
         rows = results[(results["model"] == model) & results["w"].isin(["-", "tuned"])]
-        label = f"{model} (tuned w)" if model.startswith("blend") else model
+        if model.startswith("blend"):
+            label = f"{model} (tuned w)"
+        elif model.startswith("td_"):
+            label = f"{model} (tuned alpha)"
+        else:
+            label = model
         ax.plot(rows["k"], rows["MAE"], label=label, linewidth=2, markersize=6, **style)
     ax.set_xlabel("k = number of the student's own weeks already known")
     ax.set_ylabel("MAE of weekly stress (1-5 scale), lower is better")

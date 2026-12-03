@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 import numpy as np
 import pandas as pd
@@ -477,13 +477,16 @@ class Blend:
         name: Base name used in result tables.
         population: Function returning the tuned population model for a training table.
         personalize: Function (pop, train, seen, w) -> predict function.
-        w_grid: Candidate weights w for this blend.
+        w_grid: Candidate values of the blend parameter w (for TD models: alpha).
+        k0_is_population: True if, with no seen weeks, every w gives the plain
+            population model (so nothing needs tuning at k = 0).
     """
 
     name: str
     population: Callable[[pd.DataFrame], BaseEstimator]
     personalize: Callable[[BaseEstimator, pd.DataFrame, pd.DataFrame, float], PredictFn]
     w_grid: list[float]
+    k0_is_population: bool = True
 
     def fit(self, train: pd.DataFrame, seen: pd.DataFrame, w: float) -> PredictFn:
         """Fit the blend with a fixed weight w.
@@ -523,7 +526,8 @@ class TunedBlend:
 
     For a given k, the training students are split with GroupKFold
     (N_INNER_FOLDS folds). Each inner validation student is treated exactly like
-    the outer held-out student: their first k weeks are "seen", the blend is fit
+    the outer held-out student: their first k weeks are "seen" (or, with
+    ``split``/``split_arg`` set, whatever split the outer loop uses), the blend is fit
     on the inner training students plus those weeks, and their remaining weeks
     are predicted. The w with the lowest pooled inner MAE is then used to fit the
     blend on all training students plus the outer student's seen weeks. Only
@@ -531,11 +535,16 @@ class TunedBlend:
 
     Attributes:
         blend: The blend to tune.
-        w_grid: Candidate weights (the blend's own w_grid).
-        choices: Log of (k, chosen w), one entry per call with k >= 1.
+        split: Function (student rows, split_arg) -> (seen, test) used for the
+            inner simulation. Default: first k available weeks.
+        split_arg: Fixed argument for ``split``; if None, the number of outer
+            seen weeks k is used.
+        choices: Log of (k, chosen w), one entry per tuned call.
     """
 
     blend: Blend
+    split: Callable[[pd.DataFrame, int], tuple[pd.DataFrame, pd.DataFrame]] = split_seen_test
+    split_arg: Optional[int] = None
     choices: list[tuple[int, float]] = field(default_factory=list)
 
     @property
@@ -544,11 +553,12 @@ class TunedBlend:
         return self.blend.w_grid
 
     def select_w(self, train: pd.DataFrame, k: int) -> float:
-        """Choose w by simulating the first-k-weeks setup on inner folds of ``train``.
+        """Choose w by simulating the outer split on inner folds of ``train``.
 
         Args:
             train: Training rows (other students only).
-            k: Number of seen weeks of the outer held-out student.
+            k: Number of seen weeks of the outer held-out student (used as the
+                split argument unless ``split_arg`` is set).
 
         Returns:
             The weight with the lowest pooled inner MAE (ties -> smallest w).
@@ -559,7 +569,7 @@ class TunedBlend:
             inner_train = train.iloc[inner_idx]
             pop = self.blend.population(inner_train)
             for _, student in train.iloc[val_idx].groupby("uid"):
-                seen, test = split_seen_test(student, k)
+                seen, test = self.split(student, k if self.split_arg is None else self.split_arg)
                 if test.empty:
                     continue
                 y = test[TARGET_REG].to_numpy()
@@ -577,12 +587,123 @@ class TunedBlend:
             seen: The held-out student's first k weeks.
 
         Returns:
-            Predict function. For k = 0 every w gives the population model, so
+            Predict function. For k = 0, if every w gives the population model,
             no tuning is done.
         """
         k = len(seen)
-        if k == 0:
+        if k == 0 and self.blend.k0_is_population:
             return self.blend.fit(train, seen, self.w_grid[0])
         w = self.select_w(train, k)
         self.choices.append((k, w))
         return self.blend.fit(train, seen, w)
+
+
+# --------------------------------------------------------------------------
+# Step 5: TD-style personal offset on top of the population k-NN
+# --------------------------------------------------------------------------
+
+ALPHA_GRID: list[float] = [0.1, 0.2, 0.3, 0.5, 0.7, 1.0]  # TD learning rates
+
+
+def population_residuals(pop: BaseEstimator, rows: pd.DataFrame) -> np.ndarray:
+    """Residuals actual - population prediction for a student's rows, in week order.
+
+    Args:
+        pop: Population model fit without this student.
+        rows: The student's rows (with the target).
+
+    Returns:
+        Array of residuals ordered by week.
+    """
+    ordered = rows.sort_values("week")
+    return ordered[TARGET_REG].to_numpy(dtype=float) - pop.predict(features(ordered))
+
+
+def td_offset(residuals: np.ndarray, alpha: float, start: float = 0.0) -> float:
+    """Learn a personal offset from residuals with the TD / exponential-moving-average rule.
+
+        offset <- offset + alpha * (residual_t - offset),   starting at offset = 0
+
+    This is the TD(0) value update from the reinforcement learning lecture,
+    V <- V + alpha * (target - V), where the "value" being learned is the
+    student's typical deviation from the population model and each week's
+    residual is the target. alpha is the learning rate: alpha = 1 keeps only the
+    latest residual, small alpha averages over many weeks. Because it starts at 0,
+    after k weeks the offset is sum_i alpha * (1 - alpha)^(k - i) * residual_i,
+    whose weights sum to 1 - (1 - alpha)^k < 1: the offset is shrunk towards
+    0 (= trust the population) when few weeks are known, and recent weeks count most.
+
+    Args:
+        residuals: Residuals in time order.
+        alpha: Learning rate in (0, 1].
+        start: Initial offset.
+
+    Returns:
+        The final offset.
+    """
+    offset = start
+    for residual in residuals:
+        offset += alpha * (residual - offset)
+    return float(offset)
+
+
+def personalize_td_offset(pop: Pipeline, train: pd.DataFrame, seen: pd.DataFrame,
+                          alpha: float) -> PredictFn:
+    """Population k-NN plus a TD-learned offset from the seen weeks, frozen for the test weeks.
+
+        pred_t = pop_pred_t + offset,   offset = td_offset(residuals of seen weeks, alpha)
+
+    With k = 0 the offset is 0, so this is exactly the population model.
+
+    Args:
+        pop: Tuned population k-NN pipeline (fit without this student).
+        train: Training rows (unused beyond ``pop``; kept for a uniform interface).
+        seen: The held-out student's first k weeks.
+        alpha: TD learning rate.
+
+    Returns:
+        Predict function.
+    """
+    offset = td_offset(population_residuals(pop, seen), alpha) if len(seen) else 0.0
+    return lambda rows: pop.predict(features(rows)) + offset
+
+
+def personalize_td_online(pop: Pipeline, train: pd.DataFrame, seen: pd.DataFrame,
+                          alpha: float) -> PredictFn:
+    """One-step-ahead TD offset that keeps learning through the test weeks.
+
+    DIFFERENT SETTING from the frozen models: the offset is learned from the
+    seen weeks and then updated after every test week, so week t is predicted
+    with pop_pred_t + offset learned from all of the student's weeks before t.
+    The returned predict function therefore reads the actual stress of the
+    rows it predicts (only to update after each prediction, never for the
+    prediction itself). Its errors are not directly comparable to models whose
+    knowledge is frozen after k weeks.
+
+    Args:
+        pop: Tuned population k-NN pipeline (fit without this student).
+        train: Training rows (unused beyond ``pop``).
+        seen: The held-out student's first k weeks.
+        alpha: TD learning rate.
+
+    Returns:
+        Predict function over a student's later weeks (any row order).
+    """
+    start = td_offset(population_residuals(pop, seen), alpha) if len(seen) else 0.0
+
+    def predict(rows: pd.DataFrame) -> np.ndarray:
+        base = pop.predict(features(rows))
+        actual = rows[TARGET_REG].to_numpy(dtype=float)
+        preds = np.empty(len(rows))
+        offset = start
+        for i in np.argsort(rows["week"].to_numpy(), kind="stable"):
+            preds[i] = base[i] + offset  # predict before seeing week i's stress
+            offset += alpha * ((actual[i] - base[i]) - offset)
+        return preds
+
+    return predict
+
+
+TD_OFFSET = Blend("td_offset", tuned_population_knn, personalize_td_offset, ALPHA_GRID)
+TD_ONLINE = Blend("td_offset_online", tuned_population_knn, personalize_td_online, ALPHA_GRID,
+                  k0_is_population=False)

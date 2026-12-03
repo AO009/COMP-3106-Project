@@ -9,7 +9,7 @@ models at a given k are directly comparable.
 
 from __future__ import annotations
 
-from typing import Iterable
+from typing import Callable, Iterable
 
 import numpy as np
 import pandas as pd
@@ -22,7 +22,15 @@ from models import ModelSpec, PredictFn
 K_VALUES: list[int] = [0, 1, 2, 3, 4, 5]
 
 
-def run_loso(df: pd.DataFrame, spec: ModelSpec, ks: Iterable[int] = K_VALUES) -> pd.DataFrame:
+SplitFn = Callable[[pd.DataFrame, int], tuple[pd.DataFrame, pd.DataFrame]]
+
+
+def run_loso(
+    df: pd.DataFrame,
+    spec: ModelSpec,
+    ks: Iterable[int] = K_VALUES,
+    split: SplitFn = split_seen_test,
+) -> pd.DataFrame:
     """Run leave-one-student-out evaluation of one model for several values of k.
 
     Missing sleep features are imputed with medians of the training students only.
@@ -32,7 +40,10 @@ def run_loso(df: pd.DataFrame, spec: ModelSpec, ks: Iterable[int] = K_VALUES) ->
     Args:
         df: Modelling table from data_utils.prepare_data().
         spec: The model to evaluate.
-        ks: Values of k to evaluate.
+        ks: Values of k to evaluate (passed to ``split``).
+        split: Function (student rows, k) -> (seen, test). Default: the first k
+            available weeks are seen; data_utils.split_by_week gives a
+            calendar split instead (k = last seen week).
 
     Returns:
         Long table of predictions with columns model, k, uid, week, y_true, y_pred.
@@ -45,7 +56,7 @@ def run_loso(df: pd.DataFrame, spec: ModelSpec, ks: Iterable[int] = K_VALUES) ->
         if not spec.uses_seen:
             shared_predict = spec.fit(train, student.iloc[:0])
         for k in ks:
-            seen, test = split_seen_test(student, k)
+            seen, test = split(student, k)
             if test.empty:
                 continue
             predict = shared_predict if shared_predict is not None else spec.fit(train, seen)

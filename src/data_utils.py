@@ -154,6 +154,24 @@ def split_seen_test(student: pd.DataFrame, k: int) -> tuple[pd.DataFrame, pd.Dat
     return ordered.iloc[:k], ordered.iloc[k:]
 
 
+def split_by_week(student: pd.DataFrame, last_seen_week: int) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Split one student's rows by calendar week: weeks <= last_seen_week are seen.
+
+    Unlike split_seen_test (first k *available* weeks), this splits at a fixed
+    point of the term, e.g. weeks 1-5 vs 6-10.
+
+    Args:
+        student: Rows of a single student.
+        last_seen_week: Last calendar week treated as seen.
+
+    Returns:
+        (seen, test) DataFrames, each sorted by week.
+    """
+    ordered = student.sort_values("week")
+    is_seen = ordered["week"] <= last_seen_week
+    return ordered[is_seen], ordered[~is_seen]
+
+
 def features(df: pd.DataFrame) -> np.ndarray:
     """Return the model feature matrix for a table.
 

@@ -1,0 +1,52 @@
+Bayesian network D -> S -> L, fit on all students (34 students, 274 student-weeks).
+Stress counted with fuzzy memberships; Laplace (add-1) smoothing.
+
+Observed level counts (hard):
+  D: none=38, some=165, many=71
+  S: low=39, medium=135, high=100
+  L: short=81, adequate=86, long=74, missing=33
+
+CPT P(D)
+         P(D=none)  P(D=some)  P(D=many)
+(prior)      0.141      0.599       0.26
+
+CPT P(S | D)
+      P(S=low)  P(S=medium)  P(S=high)
+D=                                    
+none     0.295        0.515      0.189
+some     0.164        0.479      0.357
+many     0.217        0.368      0.415
+
+CPT P(L | S)
+        P(L=short)  P(L=adequate)  P(L=long)
+S=                                          
+low          0.264          0.411      0.325
+medium       0.301          0.364      0.335
+high         0.423          0.315      0.263
+
+Query P(S | D)  [VE]
+      P(S=low)  P(S=medium)  P(S=high)
+D=                                    
+none     0.295        0.515      0.189
+some     0.164        0.479      0.357
+many     0.217        0.368      0.415
+
+Query P(L | D), S hidden and summed out  [VE]
+      P(L=short)  P(L=adequate)  P(L=long)
+D=                                        
+none       0.313          0.368      0.318
+some       0.339          0.354      0.308
+many       0.344          0.354      0.303
+
+Query P(S | D, L)  (diagnostic)  [VE]
+               P(S=low)  P(S=medium)  P(S=high)
+D=   L=                                        
+none short        0.249        0.496      0.256
+     adequate     0.329        0.509      0.162
+     long         0.301        0.542      0.156
+some short        0.127        0.427      0.446
+     adequate     0.190        0.493      0.317
+     long         0.173        0.522      0.305
+many short        0.167        0.323      0.510
+     adequate     0.252        0.379      0.369
+     long         0.233        0.407      0.360

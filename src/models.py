@@ -58,16 +58,21 @@ class ModelSpec:
         fit: Function (train, seen) -> predict function.
         uses_seen: True if the model uses the held-out student's seen weeks. If
             False, the LOSO loop fits it once per student and reuses it for all k.
+        target_col: Optional target column overriding the task default (e.g.
+            a discretized sleep level for the Bayesian network).
     """
 
     name: str
     task: str
     fit: FitFn
     uses_seen: bool = False
+    target_col: Optional[str] = None
 
     @property
     def target(self) -> str:
         """Name of the target column this model predicts."""
+        if self.target_col is not None:
+            return self.target_col
         return TARGET_REG if self.task == "regression" else TARGET_CLF
 
 

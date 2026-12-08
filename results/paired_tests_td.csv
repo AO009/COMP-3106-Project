@@ -9,3 +9,13 @@ k,comparison,n_students,wins,losses,ties,p_value,bonferroni_alpha,passes_bonferr
 4,td_offset_tuned vs blend_shrinkage_tuned,34,18,16,0,0.19056250608991832,0.005,False
 5,td_offset_tuned vs population_knn,34,19,10,5,0.02977040515042219,0.005,False
 5,td_offset_tuned vs blend_shrinkage_tuned,34,15,19,0,0.4775884869741276,0.005,False
+1,td_offset_within_tuned vs td_offset_tuned,34,11,23,0,0.12497017800342292,0.005,False
+1,td_offset_within_tuned vs population_knn,34,14,20,0,0.5206828033551574,0.005,False
+2,td_offset_within_tuned vs td_offset_tuned,34,15,19,0,0.8132243170402944,0.005,False
+2,td_offset_within_tuned vs population_knn,34,19,15,0,0.4567767282715067,0.005,False
+3,td_offset_within_tuned vs td_offset_tuned,34,17,17,0,0.5771621782332659,0.005,False
+3,td_offset_within_tuned vs population_knn,34,21,13,0,0.2777551868930459,0.005,False
+4,td_offset_within_tuned vs td_offset_tuned,34,20,14,0,0.27023737831041217,0.005,False
+4,td_offset_within_tuned vs population_knn,34,22,12,0,0.15271678159479052,0.005,False
+5,td_offset_within_tuned vs td_offset_tuned,34,18,16,0,0.5206828033551574,0.005,False
+5,td_offset_within_tuned vs population_knn,34,22,12,0,0.04639338422566652,0.005,False

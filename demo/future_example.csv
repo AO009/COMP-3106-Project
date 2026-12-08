@@ -1,0 +1,15 @@
+# FUTURE scenario for the what-if demo (one row per upcoming week).
+# Columns:
+#   week           week of term, 1-10 (the model was trained on a 10-week term)
+#   deadlines      number of deadlines you expect that week (0 or more)
+#   sleep_hours    hours of sleep you expect per night (blank = a typical value is used)
+#   sleep_quality  expected sleep quality, 1 = very bad ... 4 = very good (blank = typical value)
+# Lines starting with # are ignored. Week 9 below has more deadlines (12) than any
+# week in the training data, so the demo flags it as beyond the data; week 10 has
+# no sleep values and uses typical ones.
+week,deadlines,sleep_hours,sleep_quality
+6,2,6.5,3
+7,4,6.0,3
+8,3,5.5,2
+9,12,5.0,2
+10,1,,

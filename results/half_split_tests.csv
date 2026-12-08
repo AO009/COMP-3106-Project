@@ -1,3 +1,5 @@
 comparison,n_students,wins,losses,ties,p_value,bonferroni_alpha,passes_bonferroni
 td_offset_tuned vs blend_shrinkage_tuned,34,18,16,0,0.49889484921004623,0.025,False
 td_offset_tuned vs population_knn,34,19,10,5,0.020099026048805858,0.025,True
+td_offset_within_tuned vs td_offset_tuned,34,16,18,0,0.7871285933069885,0.025,False
+td_offset_within_tuned vs population_knn,34,22,12,0,0.023753465386107564,0.025,True

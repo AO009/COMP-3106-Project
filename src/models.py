@@ -34,6 +34,7 @@ N_INNER_FOLDS: int = 5
 
 TREE_GRID: dict[str, list[int]] = {"max_depth": [2, 3, 4, 5], "min_samples_leaf": [5, 10]}
 KNN_GRID: dict[str, list[int]] = {"knn__n_neighbors": [5, 10, 15, 25]}
+RIDGE_GRID: dict[str, list[float]] = {"ridge__alpha": [0.01, 0.1, 1, 10, 100, 1000]}
 
 # Personalization (Step 4)
 # Candidate weights of the held-out student's own weeks. Row blends duplicate rows
@@ -243,6 +244,156 @@ def tuned_population_knn(train: pd.DataFrame) -> Pipeline:
     return _POPULATION_CACHE[key]
 
 
+def tuned_population_ridge(train: pd.DataFrame) -> Pipeline:
+    """Standardized ridge regression, alpha tuned by grouped CV on MAE, fit on ``train`` (cached).
+
+    Unlike k-NN and the tree, a linear model extrapolates: stress keeps changing
+    by the same amount per extra deadline or hour of sleep beyond the range of
+    the training data, which the what-if presets rely on.
+
+    Args:
+        train: Training rows.
+
+    Returns:
+        The fitted, tuned pipeline (scaler + ridge).
+    """
+    key = _table_key("ridge", train)
+    if key not in _POPULATION_CACHE:
+        pipe = Pipeline([("scale", StandardScaler()), ("ridge", Ridge())])
+        _POPULATION_CACHE[key] = tune(pipe, RIDGE_GRID, train, TARGET_REG,
+                                      "neg_mean_absolute_error")
+    return _POPULATION_CACHE[key]
+
+
+def ridge_coefficients(model: Pipeline) -> pd.Series:
+    """Ridge coefficients in original units (stress change per one unit of each feature).
+
+    The pipeline standardizes features, so a coefficient b on the standardized
+    scale corresponds to b / sd per original unit.
+
+    Args:
+        model: Fitted scaler + ridge pipeline.
+
+    Returns:
+        Series feature -> coefficient, plus "intercept" (stress at all features = 0).
+    """
+    scaler, ridge = model.named_steps["scale"], model.named_steps["ridge"]
+    coef = ridge.coef_ / scaler.scale_
+    intercept = ridge.intercept_ - float(np.sum(coef * scaler.mean_))
+    return pd.Series([*coef, intercept], index=[*FEATURES, "intercept"])
+
+
+def centre_within_students(rows: pd.DataFrame) -> pd.DataFrame:
+    """Subtract each student's own means from their features and stress.
+
+    Args:
+        rows: Rows of one or more students (uid, FEATURES, TARGET_REG; imputed).
+
+    Returns:
+        Copy in which FEATURES and TARGET_REG are within-student deviations.
+    """
+    cols = [*FEATURES, TARGET_REG]
+    out = rows.copy()
+    out[cols] = rows[cols] - rows.groupby("uid")[cols].transform("mean")
+    return out
+
+
+@dataclass(frozen=True)
+class WithinStudentModel:
+    """Population model with shared within-student ("fixed effects") slopes.
+
+        pop_pred(x) = grand_mean_y + slopes . (x - grand_mean_x)
+
+    The slopes say how a student's stress moves when THEIR OWN deadlines,
+    sleep or week change; the grand means put an unseen student at the
+    average level. The student's own level is left to the TD offset.
+
+    Attributes:
+        slopes: Stress change per unit of each feature (original units).
+        grand_mean_x: Mean of each feature over the training rows.
+        grand_mean_y: Mean stress over the training rows.
+        alpha: Ridge penalty chosen by grouped CV.
+        n_rows: Number of training rows.
+    """
+
+    slopes: np.ndarray
+    grand_mean_x: np.ndarray
+    grand_mean_y: float
+    alpha: float
+    n_rows: int
+
+    def predict(self, x: np.ndarray) -> np.ndarray:
+        """Predict stress for a feature matrix (columns in FEATURES order).
+
+        Args:
+            x: Array of shape (n_rows, len(FEATURES)).
+
+        Returns:
+            Predicted stress per row.
+        """
+        return self.grand_mean_y + (np.asarray(x, dtype=float) - self.grand_mean_x) @ self.slopes
+
+    def coefficients(self) -> pd.Series:
+        """Slopes in original units, indexed by feature."""
+        return pd.Series(self.slopes, index=FEATURES)
+
+
+def tuned_population_within(train: pd.DataFrame) -> WithinStudentModel:
+    """Within-student ridge: shared slopes fit on student-centred data (cached).
+
+    Why: the load effect only exists WITHIN students. Across all student-weeks,
+    deadlines and stress are unrelated (r = -0.03), because students with many
+    deadlines are not more stressed on average; but within a student, a week
+    with more deadlines than usual is a more stressful week (r = +0.24,
+    p < 0.001, on the 34 filtered students). A population model fit on raw rows
+    (k-NN, ridge) therefore learns a flat or negative deadline effect.
+    Centring each training student's features and stress by their own means
+    removes the between-student differences, so ridge learns only the
+    within-student slopes. No intercept is fit: centred data has mean 0.
+
+    Only the training students are centred (each by their own means); the
+    held-out student's means are never used. Their level comes from the
+    training grand mean (k = 0) plus, in td_offset_within, the TD offset.
+
+    The ridge penalty alpha is tuned by GroupKFold over training students on
+    the centred data (MAE of within-student deviations). Features are scaled
+    (not centred again) inside the pipeline; slopes are converted back to
+    original units.
+
+    Args:
+        train: Training rows (imputed).
+
+    Returns:
+        The fitted WithinStudentModel.
+    """
+    key = _table_key("within", train)
+    if key not in _POPULATION_CACHE:
+        centred = centre_within_students(train)
+        pipe = Pipeline([("scale", StandardScaler(with_mean=False)),
+                         ("ridge", Ridge(fit_intercept=False))])
+        best = tune(pipe, RIDGE_GRID, centred, TARGET_REG, "neg_mean_absolute_error")
+        slopes = best.named_steps["ridge"].coef_ / best.named_steps["scale"].scale_
+        _POPULATION_CACHE[key] = WithinStudentModel(
+            slopes=slopes, grand_mean_x=features(train).mean(axis=0),
+            grand_mean_y=float(train[TARGET_REG].mean()),
+            alpha=float(best.named_steps["ridge"].alpha), n_rows=len(train))
+    return _POPULATION_CACHE[key]
+
+
+def fit_within_regressor(train: pd.DataFrame, seen: pd.DataFrame) -> PredictFn:
+    """Within-student population model with offset 0: grand mean + shared slopes.
+
+    Args:
+        train: Training rows.
+        seen: Ignored.
+
+    Returns:
+        Predict function.
+    """
+    model = tuned_population_within(train)
+    return lambda rows: model.predict(features(rows))
+
+
 def fit_tree_regressor(train: pd.DataFrame, seen: pd.DataFrame) -> PredictFn:
     """Population decision tree regressor, depth/leaf size tuned by grouped CV on MAE.
 
@@ -254,6 +405,19 @@ def fit_tree_regressor(train: pd.DataFrame, seen: pd.DataFrame) -> PredictFn:
         Predict function of the tuned tree.
     """
     return sklearn_predictor(tuned_population_tree(train))
+
+
+def fit_ridge_regressor(train: pd.DataFrame, seen: pd.DataFrame) -> PredictFn:
+    """Population ridge regression on standardized features, alpha tuned by grouped CV on MAE.
+
+    Args:
+        train: Training rows.
+        seen: Ignored.
+
+    Returns:
+        Predict function of the tuned ridge model.
+    """
+    return sklearn_predictor(tuned_population_ridge(train))
 
 
 def fit_knn_regressor(train: pd.DataFrame, seen: pd.DataFrame) -> PredictFn:
@@ -342,6 +506,7 @@ def population_regression_specs() -> list[ModelSpec]:
         ModelSpec("baseline_running_mean", "regression", fit_running_mean, uses_seen=True),
         ModelSpec("population_tree", "regression", fit_tree_regressor),
         ModelSpec("population_knn", "regression", fit_knn_regressor),
+        ModelSpec("population_ridge", "regression", fit_ridge_regressor),
     ]
 
 
@@ -660,8 +825,11 @@ def personalize_td_offset(pop: Pipeline, train: pd.DataFrame, seen: pd.DataFrame
 
     With k = 0 the offset is 0, so this is exactly the population model.
 
+    Works with any fitted population model (k-NN for td_offset, ridge for
+    td_offset_ridge, within-student slopes for td_offset_within).
+
     Args:
-        pop: Tuned population k-NN pipeline (fit without this student).
+        pop: Tuned population model (fit without this student).
         train: Training rows (unused beyond ``pop``; kept for a uniform interface).
         seen: The held-out student's first k weeks.
         alpha: TD learning rate.
@@ -710,5 +878,9 @@ def personalize_td_online(pop: Pipeline, train: pd.DataFrame, seen: pd.DataFrame
 
 
 TD_OFFSET = Blend("td_offset", tuned_population_knn, personalize_td_offset, ALPHA_GRID)
+TD_OFFSET_RIDGE = Blend("td_offset_ridge", tuned_population_ridge, personalize_td_offset,
+                        ALPHA_GRID)
+TD_OFFSET_WITHIN = Blend("td_offset_within", tuned_population_within, personalize_td_offset,
+                         ALPHA_GRID)
 TD_ONLINE = Blend("td_offset_online", tuned_population_knn, personalize_td_online, ALPHA_GRID,
                   k0_is_population=False)

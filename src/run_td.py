@@ -1,9 +1,13 @@
 """Step 5: TD personal offset, first-half -> second-half test, Load-Resilience Index.
 
 Uses the same filtered data, LOSO loop, population k-NN and inner GroupKFold
-tuning as Steps 3-4. Saves:
+tuning as Steps 3-4. The TD offset is also evaluated on top of a population
+ridge (td_offset_ridge) and of the within-student model (td_offset_within,
+models.tuned_population_within). Saves:
     results/td_regression.csv          metrics for k = 0..5 (TD models + Step 4 references)
-    results/paired_tests_td.csv        td_offset (tuned) vs population_knn / blend_shrinkage
+    results/paired_tests_td.csv        td_offset (tuned) vs population_knn / blend_shrinkage;
+                                       td_offset_within (tuned) vs td_offset / population_knn
+                                       (separate Bonferroni family)
     results/error_vs_k_td.png          error_vs_k.png with the td_offset line added
     results/half_split.csv             MAE on weeks 6-10 after seeing weeks 1-5
     results/half_split_tests.csv       paired tests for the half split
@@ -28,8 +32,9 @@ from scipy.stats import spearmanr
 
 from data_utils import TARGET_REG, prepare_data, resolve_path, split_by_week
 from evaluate import paired_comparison, run_loso, summarize
-from models import (BLENDS, TD_OFFSET, TD_ONLINE, ModelSpec, TunedBlend, fit_knn_regressor,
-                    fit_running_mean)
+from models import (BLENDS, TD_OFFSET, TD_OFFSET_RIDGE, TD_OFFSET_WITHIN, TD_ONLINE, ModelSpec,
+                    TunedBlend, fit_knn_regressor, fit_ridge_regressor, fit_running_mean,
+                    fit_within_regressor)
 from run_personalized import (STYLE, _style_axes, build_specs, chosen_w_summary,
                               paired_tests, plot_error_vs_k)
 from run_population import evaluate_specs
@@ -37,6 +42,9 @@ from run_population import evaluate_specs
 MAIN_METHOD: str = "td_offset_tuned"  # pre-specified main method of this step
 TEST_REFERENCES: tuple[str, ...] = ("population_knn", "blend_shrinkage_tuned")
 TEST_KS: list[int] = [1, 2, 3, 4, 5]
+# Second, separate test family (own Bonferroni correction): the within-student model.
+WITHIN_METHOD: str = "td_offset_within_tuned"
+WITHIN_REFERENCES: tuple[str, ...] = ("td_offset_tuned", "population_knn")
 
 HALF_LAST_WEEK: int = 5  # half split: weeks 1-5 seen, weeks 6-10 predicted
 MIN_WEEKS_PER_HALF: int = 2  # LRI stability: weeks needed in each half
@@ -67,7 +75,11 @@ def build_td_specs() -> tuple[list[ModelSpec], dict[str, tuple[str, str]], dict[
         name = f"td_offset_a{alpha:g}"
         specs.append(ModelSpec(name, "regression", TD_OFFSET.fixed(alpha), uses_seen=True))
         meta[name] = (TD_OFFSET.name, f"{alpha:g}")
-    for blend in (TD_OFFSET, TD_ONLINE):
+    for name, fit in (("population_ridge", fit_ridge_regressor),
+                      ("population_within", fit_within_regressor)):
+        specs.append(ModelSpec(name, "regression", fit))
+        meta[name] = (name, "-")
+    for blend in (TD_OFFSET, TD_ONLINE, TD_OFFSET_RIDGE, TD_OFFSET_WITHIN):
         tuned[blend.name] = TunedBlend(blend)
         name = f"{blend.name}_tuned"
         specs.append(ModelSpec(name, "regression", tuned[blend.name], uses_seen=True))
@@ -96,10 +108,13 @@ def run_k_sweep(df: pd.DataFrame, results_dir: Path) -> pd.DataFrame:
     plot_error_vs_k(results, results_dir / "error_vs_k_td.png", TD_STYLE)
 
     tests = paired_tests(preds, MAIN_METHOD, TEST_REFERENCES, TEST_KS)
-    tests.to_csv(results_dir / "paired_tests_td.csv", index=False)
+    within_tests = paired_tests(preds, WITHIN_METHOD, WITHIN_REFERENCES, TEST_KS)
+    pd.concat([tests, within_tests], ignore_index=True).to_csv(
+        results_dir / "paired_tests_td.csv", index=False)
 
-    main_specs = ["population_knn", "individual_mean", "blend_shrinkage_tuned",
-                  "td_offset_tuned"]
+    main_specs = ["baseline_week_mean", "population_knn", "population_ridge", "population_within",
+                  "individual_mean", "blend_shrinkage_tuned", "td_offset_tuned",
+                  "td_offset_ridge_tuned", "td_offset_within_tuned"]
     print("\n=== Pooled MAE by k: main comparison ===")
     print(results.pivot(index="spec", columns="k", values="MAE")
           .reindex(main_specs).round(3).to_string())
@@ -115,10 +130,13 @@ def run_k_sweep(df: pd.DataFrame, results_dir: Path) -> pd.DataFrame:
     print(results.pivot(index="spec", columns="k", values="MAE")
           .reindex(["td_offset_online_tuned"]).round(3).to_string())
     print("\n=== Chosen alpha (tuned inside each LOSO round) ===")
-    alpha_summary = chosen_w_summary({n: tuned[n] for n in ("td_offset", "td_offset_online")})
+    alpha_summary = chosen_w_summary({n: tuned[n] for n in ("td_offset", "td_offset_online",
+                                                            "td_offset_ridge",
+                                                            "td_offset_within")})
     print(alpha_summary.rename(columns=lambda c: c.replace("_w", "_alpha"))
           .to_string(index=False).replace("w=", "a="))
     _print_tests(tests, f"{MAIN_METHOD} (pre-specified) vs references, k = 1..5")
+    _print_tests(within_tests, f"{WITHIN_METHOD} vs references, k = 1..5 (separate family)")
     return preds
 
 
@@ -169,12 +187,22 @@ def run_half_split(df: pd.DataFrame, results_dir: Path) -> None:
     tuned = {
         "blend_shrinkage": TunedBlend(shrinkage, split=split_by_week, split_arg=HALF_LAST_WEEK),
         "td_offset": TunedBlend(TD_OFFSET, split=split_by_week, split_arg=HALF_LAST_WEEK),
+        "td_offset_ridge": TunedBlend(TD_OFFSET_RIDGE, split=split_by_week,
+                                      split_arg=HALF_LAST_WEEK),
+        "td_offset_within": TunedBlend(TD_OFFSET_WITHIN, split=split_by_week,
+                                       split_arg=HALF_LAST_WEEK),
     }
     specs = [
         ModelSpec("population_knn", "regression", fit_knn_regressor),
         ModelSpec("individual_mean", "regression", fit_running_mean, uses_seen=True),
         ModelSpec("blend_shrinkage_tuned", "regression", tuned["blend_shrinkage"], uses_seen=True),
         ModelSpec("td_offset_tuned", "regression", tuned["td_offset"], uses_seen=True),
+        ModelSpec("population_ridge", "regression", fit_ridge_regressor),
+        ModelSpec("td_offset_ridge_tuned", "regression", tuned["td_offset_ridge"],
+                  uses_seen=True),
+        ModelSpec("population_within", "regression", fit_within_regressor),
+        ModelSpec("td_offset_within_tuned", "regression", tuned["td_offset_within"],
+                  uses_seen=True),
     ]
     preds = pd.concat([run_loso(df, s, [HALF_LAST_WEEK], split=split_by_week) for s in specs],
                       ignore_index=True)
@@ -190,7 +218,16 @@ def run_half_split(df: pd.DataFrame, results_dir: Path) -> None:
     tests = pd.DataFrame(rows)
     tests["bonferroni_alpha"] = 0.05 / len(tests)
     tests["passes_bonferroni"] = tests["p_value"] < tests["bonferroni_alpha"]
-    tests.to_csv(results_dir / "half_split_tests.csv", index=False)
+
+    within = preds[preds["model"] == WITHIN_METHOD]  # separate family, own correction
+    within_tests = pd.DataFrame([
+        {"comparison": f"{WITHIN_METHOD} vs {ref}",
+         **paired_comparison(within, preds[preds["model"] == ref])}
+        for ref in WITHIN_REFERENCES])
+    within_tests["bonferroni_alpha"] = 0.05 / len(within_tests)
+    within_tests["passes_bonferroni"] = within_tests["p_value"] < within_tests["bonferroni_alpha"]
+    pd.concat([tests, within_tests], ignore_index=True).to_csv(
+        results_dir / "half_split_tests.csv", index=False)
 
     print(f"\n=== Half split: predict weeks {HALF_LAST_WEEK + 1}-10 after seeing weeks "
           f"1-{HALF_LAST_WEEK} ({preds['uid'].nunique()} students, "
@@ -200,6 +237,7 @@ def run_half_split(df: pd.DataFrame, results_dir: Path) -> None:
         counts = pd.Series([w for _, w in tb.choices]).value_counts().sort_index()
         print(f"  chosen parameter, {name}: " + ", ".join(f"{w:g}:{n}" for w, n in counts.items()))
     _print_tests(tests, "half split")
+    _print_tests(within_tests, "half split, within-student model (separate family)")
 
 
 # --------------------------------------------------------------------------

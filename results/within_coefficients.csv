@@ -1,0 +1,5 @@
+feature,slope,unit,ridge_alpha
+week,0.05086874800124061,per week of term,100.0
+deadlines_total,0.08327699834367805,per extra deadline,100.0
+sleep_hours_mean,-0.03593818998080202,per extra hour of sleep,100.0
+sleep_quality_mean,-0.11804524003675762,per unit of sleep quality (1-4),100.0

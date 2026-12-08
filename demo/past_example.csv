@@ -1,0 +1,15 @@
+# PAST weeks for the what-if demo (one row per week you have already lived through).
+# Columns:
+#   week           week of term, 1-10 (the model was trained on a 10-week term)
+#   deadlines      number of assignment / exam deadlines that week (0 or more)
+#   sleep_hours    average hours of sleep per night that week (may be left blank)
+#   sleep_quality  average sleep quality, 1 = very bad, 2 = fairly bad, 3 = fairly good, 4 = very good (may be blank)
+#   stress         your average stress that week, 1 = feeling great ... 5 = stressed out
+# Lines starting with # are ignored. Your past weeks set your personal offset
+# (Load-Resilience Index); with no past file the predictions are population-only.
+week,deadlines,sleep_hours,sleep_quality,stress
+1,0,7.0,3,2.0
+2,1,6.5,3,2.5
+3,2,6.5,3,2.5
+4,3,6.0,2,3.0
+5,2,6.5,3,2.5

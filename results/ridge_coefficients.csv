@@ -1,0 +1,6 @@
+feature,coefficient,ridge_alpha
+week,0.05143158973960037,100
+deadlines_total,-0.022708895065014674,100
+sleep_hours_mean,-0.13105566083085662,100
+sleep_quality_mean,-0.1689099804461794,100
+intercept,4.365240418849002,100

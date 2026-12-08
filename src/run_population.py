@@ -4,6 +4,7 @@ Runs every regression and classification model for k = 0..5 and saves:
     results/population_regression.csv
     results/population_classification.csv
     results/confusion_<best classifier>_k0.png
+    results/ridge_coefficients.csv     population ridge fit on all students, original units
 
 Usage (from the repo root):
     python src/run_population.py [--data data/weekly.csv] [--results-dir results]
@@ -21,9 +22,10 @@ import matplotlib.pyplot as plt
 import pandas as pd
 from sklearn.metrics import ConfusionMatrixDisplay
 
-from data_utils import STRESS_LEVELS, TARGET_CLF, prepare_data, resolve_path
+from data_utils import STRESS_LEVELS, TARGET_CLF, impute_from_train, prepare_data, resolve_path
 from evaluate import K_VALUES, pooled_confusion, run_loso, summarize
-from models import ModelSpec, population_classification_specs, population_regression_specs
+from models import (ModelSpec, population_classification_specs, population_regression_specs,
+                    ridge_coefficients, tuned_population_ridge)
 
 
 def evaluate_specs(df: pd.DataFrame, specs: list[ModelSpec]) -> pd.DataFrame:
@@ -62,6 +64,36 @@ def plot_confusion(preds: pd.DataFrame, model: str, k: int, out: Path) -> None:
     fig.tight_layout()
     fig.savefig(out, dpi=150)
     plt.close(fig)
+
+
+def report_ridge_coefficients(df: pd.DataFrame, out: Path) -> pd.Series:
+    """Fit the tuned population ridge on all students and save its coefficients.
+
+    Coefficients are in original units: change in stress (1-5 scale) per extra
+    deadline, per extra hour of sleep, per unit of sleep quality, per week.
+
+    Args:
+        df: Modelling table (sleep imputed here with the all-student medians).
+        out: Output CSV path.
+
+    Returns:
+        Coefficients (plus intercept), indexed by feature.
+    """
+    (train,) = impute_from_train(df)
+    model = tuned_population_ridge(train)
+    coef = ridge_coefficients(model)
+    alpha = model.named_steps["ridge"].alpha
+    table = coef.rename("coefficient").rename_axis("feature").reset_index()
+    table["ridge_alpha"] = alpha
+    table.to_csv(out, index=False)
+    units = {"week": "per week of term", "deadlines_total": "per extra deadline",
+             "sleep_hours_mean": "per extra hour of sleep",
+             "sleep_quality_mean": "per unit of sleep quality (1-4)", "intercept": ""}
+    print(f"\n=== Population ridge on all {df['uid'].nunique()} students "
+          f"(alpha = {alpha:g}), stress change in original units ===")
+    for feature, value in coef.items():
+        print(f"  {feature:20s} {value:+.3f}  {units[feature]}")
+    return coef
 
 
 def print_data_summary(df: pd.DataFrame) -> None:
@@ -110,6 +142,8 @@ def main() -> None:
 
     reg.to_csv(results_dir / "population_regression.csv", index=False)
     clf.to_csv(results_dir / "population_classification.csv", index=False)
+
+    report_ridge_coefficients(df, results_dir / "ridge_coefficients.csv")
 
     best = clf[(clf["k"] == 0) & ~clf["model"].str.startswith("baseline")] \
         .sort_values("macro_F1", ascending=False)["model"].iloc[0]
